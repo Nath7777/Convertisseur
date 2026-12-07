@@ -1,18 +1,41 @@
 if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
 const $ = s => document.querySelector(s);
-const IMG = ["jpg","jpeg","png","webp","gif","bmp","avif","svg"];
+const IMG = ["jpg","jpeg","jfif","png","webp","gif","bmp","avif","svg","ico","tif","tiff","heic","heif"];
 const MIME = { png: "image/png", jpg: "image/jpeg", webp: "image/webp" };
 const OUT = {
-  image: ["png","jpg","webp","bmp","pdf","docx"],
-  pdf:   ["docx","docx-img","txt","html","png","jpg","webp"],
-  docx:  ["pdf","html","txt"],
-  sheet: ["csv","json","html","xlsx","docx","pdf","txt"],
-  text:  ["pdf","docx","txt","html"],
-  video: ["webm","mp4","mkv","mp3","wav","png","jpg","webp"],
+  image: ["png","jpg","webp","gif","bmp","tiff","ico","pdf","docx","txt-ocr","base64"],
+  pdf:   ["docx","docx-img","txt","txt-ocr","md","html","png","jpg","webp","pdf-pages"],
+  docx:  ["pdf","html","md","txt"],
+  sheet: ["xlsx","ods","xls","csv","tsv","json","yaml","xml","html","md","docx","pdf","txt"],
+  data:  ["json","yaml","xml","csv","tsv","xlsx","ods","html","md","docx","pdf","txt"],
+  text:  ["pdf","docx","html","md","txt"],
+  video: ["webm","mp4","mkv","gif","mp3","wav","png","jpg","webp"],
   audio: ["mp3","wav","webm","mp4","ogg"]
 };
 let items = [];
+
+/* Bibliothèques chargées à la demande (seulement si la conversion en a besoin) */
+const CDN = "https://cdn.jsdelivr.net/npm/";
+const LIB = {
+  yaml: CDN + "js-yaml@4.1.0/dist/js-yaml.min.js",
+  turndown: CDN + "turndown@7.2.0/dist/turndown.js",
+  gfm: CDN + "turndown-plugin-gfm@1.0.2/dist/turndown-plugin-gfm.js",
+  heic: CDN + "heic2any@0.0.4/dist/heic2any.min.js",
+  pako: CDN + "pako@1.0.11/dist/pako.min.js",
+  utif: CDN + "utif@3.1.0/UTIF.js",
+  pdflib: CDN + "pdf-lib@1.17.1/dist/pdf-lib.min.js",
+  ocr: CDN + "tesseract.js@5.1.1/dist/tesseract.min.js",
+  gif: CDN + "gifenc@1.0.3/+esm"
+};
+const loaded = {};
+function need(...urls) {
+  return urls.reduce((p, url) => p.then(() => loaded[url] ||= new Promise((r, j) => {
+    const s = document.createElement("script"); s.src = url; s.onload = r;
+    s.onerror = () => { delete loaded[url]; j(new Error("Impossible de charger une bibliothèque nécessaire (vérifie ta connexion Internet).")); };
+    document.head.append(s);
+  })), Promise.resolve());
+}
 
 const ext = f => f.name.split(".").pop().toLowerCase();
 const base = f => f.name.replace(/\.[^.]+$/, "");
@@ -22,22 +45,164 @@ function kind(f) {
   if (f.type.startsWith("image/") || IMG.includes(e)) return "image";
   if (e === "pdf") return "pdf";
   if (e === "docx") return "docx";
-  if (["xlsx","xls","ods"].includes(e)) return "sheet";
-  if (f.type.startsWith("video/") || ["mp4","webm","mov","mkv","m4v"].includes(e)) return "video";
-  if (f.type.startsWith("audio/") || ["mp3","wav","ogg","m4a","aac"].includes(e)) return "audio";
-  if (["txt","md","html","htm","csv","json","log"].includes(e)) return "text";
+  if (["xlsx","xlsm","xls","ods","numbers"].includes(e)) return "sheet";
+  if (["json","yaml","yml","xml","csv","tsv"].includes(e)) return "data";
+  if (f.type.startsWith("video/") || ["mp4","webm","mov","mkv","m4v","ogv","avi"].includes(e)) return "video";
+  if (f.type.startsWith("audio/") || ["mp3","wav","ogg","oga","opus","m4a","aac","flac","weba"].includes(e)) return "audio";
+  if (["txt","md","markdown","html","htm","log","rtf"].includes(e) || f.type.startsWith("text/")) return "text";
   return null;
 }
 
 const size = n => n > 1e6 ? (n/1e6).toFixed(1)+" Mo" : Math.max(1,Math.round(n/1e3))+" Ko";
 
 /* ---------- Helpers ---------- */
-const loadImg = f => new Promise((res, rej) => {
-  const i = new Image(); 
-  i.onload = () => res(i); 
+const rawImg = f => new Promise((res, rej) => {
+  const i = new Image();
+  i.onload = () => res(i);
   i.onerror = () => rej(new Error("L'image est corrompue ou dans un format illisible."));
-  i.src = URL.createObjectURL(/\.svg$/i.test(f.name) && f.type !== "image/svg+xml" ? new Blob([f], { type: "image/svg+xml" }) : f);
+  i.src = URL.createObjectURL(f.name && /\.svg$/i.test(f.name) && f.type !== "image/svg+xml" ? new Blob([f], { type: "image/svg+xml" }) : f);
 });
+
+async function loadImg(f) {
+  const e = ext(f);
+  if (["heic","heif"].includes(e) || /hei[cf]/i.test(f.type)) {   // photos iPhone
+    try { return await rawImg(f); } catch (er) {}                 // Safari sait les lire nativement
+    await need(LIB.heic);
+    try { const r = await heic2any({ blob: f, toType: "image/png" }); return rawImg(Array.isArray(r) ? r[0] : r); }
+    catch (er) { throw new Error("Impossible de décoder cette image HEIC."); }
+  }
+  if (["tif","tiff"].includes(e)) {
+    await need(LIB.pako, LIB.utif);
+    const buf = await f.arrayBuffer(), ifds = UTIF.decode(buf);
+    if (!ifds.length) throw new Error("Fichier TIFF illisible.");
+    UTIF.decodeImage(buf, ifds[0]);
+    const rgba = UTIF.toRGBA8(ifds[0]), w = ifds[0].width, h = ifds[0].height, c = document.createElement("canvas");
+    c.width = w; c.height = h; c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, w * h * 4), w, h), 0, 0);
+    return c;
+  }
+  return rawImg(f);
+}
+
+/* Options utilisateur (qualité / taille max des images) */
+const opts = () => ({ q: ($("#q") ? +$("#q").value : 92) / 100, max: $("#max") ? +$("#max").value : 0 });
+
+/* Encodage ICO (favicon multi-tailles, PNG intégrés) */
+async function ico(src, w, h) {
+  const S = [16, 32, 48, 64, 128, 256].filter((s, i) => i < 3 || s <= Math.max(w, h)), pngs = [];
+  for (const s of S) {
+    const c = document.createElement("canvas"); c.width = c.height = s;
+    const x = c.getContext("2d"), r = Math.min(s / w, s / h); x.imageSmoothingQuality = "high";
+    x.drawImage(src, (s - w * r) / 2, (s - h * r) / 2, w * r, h * r);
+    pngs.push(new Uint8Array(await (await toBlob(c, "image/png")).arrayBuffer()));
+  }
+  const o = new DataView(new ArrayBuffer(6 + 16 * S.length)); o.setUint16(2, 1, true); o.setUint16(4, S.length, true);
+  let off = 6 + 16 * S.length;
+  S.forEach((s, i) => { const p = 6 + 16 * i; o.setUint8(p, s & 255); o.setUint8(p + 1, s & 255); o.setUint16(p + 4, 1, true); o.setUint16(p + 6, 32, true); o.setUint32(p + 8, pngs[i].length, true); o.setUint32(p + 12, off, true); off += pngs[i].length; });
+  return new Blob([o, ...pngs], { type: "image/x-icon" });
+}
+
+/* Encodage GIF (image fixe ou animation à partir d'une vidéo) */
+async function gifFrames(w, h, n, draw, delay, prog) {
+  const { GIFEncoder, quantize, applyPalette } = await import(LIB.gif);
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const x = c.getContext("2d", { willReadFrequently: true }), g = GIFEncoder();
+  for (let i = 0; i < n; i++) {
+    x.fillStyle = "#fff"; x.fillRect(0, 0, w, h); await draw(x, i);
+    const d = x.getImageData(0, 0, w, h).data, pal = quantize(d, 256);
+    g.writeFrame(applyPalette(d, pal), w, h, { palette: pal, delay });
+    prog && prog((i + 1) / n);
+  }
+  g.finish(); return new Blob([g.bytes()], { type: "image/gif" });
+}
+
+async function videoGif(f, prog) {
+  const v = document.createElement("video"); v.muted = true; v.preload = "auto"; v.src = URL.createObjectURL(f);
+  try {
+    await new Promise((r, j) => { v.onloadeddata = r; v.onerror = () => j(new Error("Le navigateur ne peut pas lire cette vidéo.")); });
+    const fps = 10, dur = Math.min(isFinite(v.duration) ? v.duration : 10, 30);
+    const W = Math.min(480, v.videoWidth), H = Math.round(W * v.videoHeight / v.videoWidth) & ~1;
+    const seek = t => new Promise(r => { v.onseeked = r; setTimeout(r, 2000); v.currentTime = t; });
+    return await gifFrames(W, H, Math.max(1, Math.floor(dur * fps)), async (x, i) => { await seek(Math.max(.001, i / fps)); x.drawImage(v, 0, 0, W, H); }, 1000 / fps, prog);
+  } finally { URL.revokeObjectURL(v.src); }
+}
+
+/* OCR (reconnaissance de texte) avec Tesseract — français + anglais */
+async function ocr(srcs, prog) {
+  await need(LIB.ocr);
+  let cur = 0;
+  const w = await Tesseract.createWorker("fra+eng", 1, { logger: m => m.status === "recognizing text" && prog((cur + m.progress) / srcs.length) });
+  try {
+    const out = [];
+    for (; cur < srcs.length; cur++) out.push((await w.recognize(typeof srcs[cur] === "function" ? await srcs[cur]() : srcs[cur])).data.text.trim());
+    return out;
+  } finally { await w.terminate(); }
+}
+
+/* HTML → Markdown */
+async function htmlToMd(html) {
+  await need(LIB.turndown, LIB.gfm);
+  const td = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
+  td.use(turndownPluginGfm.gfm); td.remove(["script", "style", "title"]);
+  return td.turndown(clean(html)).replace(/\n{3,}/g, "\n\n").trim() + "\n";
+}
+
+/* ---------- Données structurées : JSON / YAML / XML / CSV ---------- */
+const scalar = t => t === "true" ? true : t === "false" ? false : /^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(t) ? +t : t;
+function xmlToObj(s) {
+  const d = new DOMParser().parseFromString(s, "application/xml");
+  if (d.querySelector("parsererror")) throw new Error("XML invalide.");
+  const conv = el => {
+    const o = {}, arr = new Set(), kids = [...el.children];
+    for (const a of el.attributes) o["@" + a.name] = scalar(a.value);
+    if (!kids.length) { const t = el.textContent.trim(); if (!el.attributes.length) return scalar(t); if (t) o["#text"] = scalar(t); return o; }
+    for (const c of kids) {
+      const v = conv(c), n = c.tagName;
+      if (!(n in o)) o[n] = v; else { if (!arr.has(n)) { o[n] = [o[n]]; arr.add(n); } o[n].push(v); }
+    }
+    return o;
+  };
+  return { [d.documentElement.tagName]: conv(d.documentElement) };
+}
+function objToXml(v) {
+  const tag = n => String(n).replace(/[^\w.-]/g, "_").replace(/^(?=[\d.-])/, "_") || "_";
+  const att = s => esc(String(s)).replace(/"/g, "&quot;");
+  const enc = (n, v, ind) => {
+    if (Array.isArray(v)) return v.map(x => enc(n, x, ind)).join("");
+    const t = tag(n);
+    if (v && typeof v === "object") {
+      const at = Object.entries(v).filter(([k]) => k[0] === "@").map(([k, x]) => ` ${tag(k.slice(1))}="${att(x)}"`).join("");
+      const kids = Object.entries(v).filter(([k]) => k[0] !== "@" && k !== "#text");
+      const txt = v["#text"] != null ? esc(String(v["#text"])) : "";
+      if (!kids.length) return `${ind}<${t}${at}>${txt}</${t}>\n`;
+      return `${ind}<${t}${at}>${txt}\n${kids.map(([k, x]) => enc(k, x, ind + "  ")).join("")}${ind}</${t}>\n`;
+    }
+    return `${ind}<${t}>${v == null ? "" : esc(String(v))}</${t}>\n`;
+  };
+  const head = '<?xml version="1.0" encoding="UTF-8"?>\n';
+  if (v && typeof v === "object" && !Array.isArray(v)) { const ks = Object.keys(v); if (ks.length === 1 && !Array.isArray(v[ks[0]])) return head + enc(ks[0], v[ks[0]], ""); }
+  return head + enc("root", Array.isArray(v) ? { item: v } : v, "");
+}
+const flat = (o, p = "", r = {}) => {
+  for (const [k, v] of Object.entries(o)) {
+    const key = p ? p + "." + k : k;
+    if (v && typeof v === "object" && !Array.isArray(v)) flat(v, key, r);
+    else r[key] = Array.isArray(v) ? (v.every(x => x === null || typeof x !== "object") ? v.join(", ") : JSON.stringify(v)) : v;
+  }
+  return r;
+};
+function toRecords(v) {   // valeur quelconque → lignes de tableau
+  while (v && typeof v === "object" && !Array.isArray(v)) {
+    const ks = Object.keys(v); if (ks.length === 1 && v[ks[0]] && typeof v[ks[0]] === "object") v = v[ks[0]]; else break;
+  }
+  if (Array.isArray(v)) return v.map(x => x && typeof x === "object" ? flat(x) : { valeur: x });
+  return v && typeof v === "object" ? [flat(v)] : [{ valeur: v }];
+}
+function mdTable(rows) {
+  if (!rows.length) return "";
+  const nc = Math.max(...rows.map(r => r.length)), c = v => String(v ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+  const line = r => "| " + Array.from({ length: nc }, (_, k) => c(r[k])).join(" | ") + " |";
+  return [line(rows[0]), "|" + " --- |".repeat(nc), ...rows.slice(1).map(line)].join("\n") + "\n";
+}
 
 const toBlob = (c, t, q = .92) => new Promise(r => c.toBlob(r, t, q));
 
@@ -69,7 +234,19 @@ function wav(buf) {
 }
 
 /* ---------- Conversions ---------- */
-const LBL = { "docx-img": "docx (pages en images, non éditable)" };
+const LBL = {
+  "docx-img": "docx (pages en images, non éditable)",
+  "txt-ocr": "txt (OCR : lire le texte de l'image)",
+  "pdf-pages": "pdf (une page par fichier)",
+  base64: "base64 (data URI)",
+  ico: "ico (favicon)",
+  md: "md (Markdown)",
+  tsv: "tsv (tabulations)",
+  xls: "xls (Excel 97)",
+  ods: "ods (LibreOffice)",
+  "video:gif": "gif (animé, 30 s max)",
+  "pdf:txt-ocr": "txt (OCR : PDF scanné)"
+};
 const MRX = { webm: "webm", mp4: "mp4", mkv: "x-matroska", ogg: "ogg" };
 const esc = s => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 const txtBlob = (t, m = "text/plain") => new Blob([t], { type: m });
@@ -877,6 +1054,36 @@ async function htmlToBlocks(html) {
   return paras;
 }
 const richDocx = paras => makeRichDocx(paras, { pw: 595.3, ph: 841.9, lm: 56.7, rm: 538.6, top: 56.7, bot: 56.7 });
+const plainLines = (text, mono) => text.split(/\r?\n/).map(t => ({ runs: [{ text: t || " ", fam: mono ? "Courier New" : "Arial", sz: mono ? 19 : 22, color: "000000" }], tabs: [], al: "left", lines: 1, lead: 13.2, before: 0, ind: 0, hang: 0 }));
+
+function rtfText(s) {   // extraction du texte d'un .rtf
+  const SKIP = /^(fonttbl|colortbl|stylesheet|info|pict|header|footer|headerl|headerr|footerl|footerr|listtable|listoverridetable|rsidtbl|generator|xmlnstbl|themedata|colorschememapping|latentstyles|datastore|mmathPr|object|fldinst)$/;
+  const cp = n => new TextDecoder("windows-1252").decode(Uint8Array.of(n));
+  let out = "", i = 0, skip = 0; const stack = [];
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "{") { stack.push(skip); i++; continue; }
+    if (ch === "}") { skip = stack.pop() || 0; i++; continue; }
+    if (ch === "\\") {
+      const m = /^\\([a-z]+)(-?\d+)? ?|^\\'([0-9a-f]{2})|^\\([\s\S])/i.exec(s.slice(i, i + 40));
+      if (!m) { i++; continue; }
+      i += m[0].length;
+      if (m[3]) { if (!skip) out += cp(parseInt(m[3], 16)); }
+      else if (m[4]) { if (m[4] === "*") skip = 1; else if (!skip && "\\{}".includes(m[4])) out += m[4]; else if (!skip && m[4] === "~") out += " "; else if (!skip && /[\r\n]/.test(m[4])) out += "\n"; }
+      else if (SKIP.test(m[1])) skip = 1;
+      else if (!skip) {
+        const w = m[1], n = +m[2];
+        if (w === "par" || w === "line") out += "\n"; else if (w === "tab") out += "\t";
+        else if (w === "u") { out += String.fromCharCode(n < 0 ? n + 65536 : n); if (s[i] && !"\\{}".includes(s[i])) i++; }
+      }
+      continue;
+    }
+    if (ch !== "\r" && ch !== "\n" && !skip) out += ch;
+    i++;
+  }
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function rowsToBlocks(rows) {   // tableau de lignes → bloc table Word
   const nc = Math.max(...rows.map(r => r.length), 1), cw = 480 / nc, bd = { w: 4, col: "808080" };
   const cell = (v, k, hdr) => ({ c: { x0: k * cw, x1: (k + 1) * cw, cs: 1, rs: 1, bt: bd, bb: bd, bl: bd, br: bd, fill: hdr ? "D9E2F3" : null },
@@ -918,12 +1125,22 @@ async function convert(it, fmt, prog) {
   const add = (blob, name = `${b}.${e}`) => out.push({ name, blob });
 
   if (k === "image") {
-    const img = await loadImg(f), w = img.naturalWidth || img.width || 800, h = img.naturalHeight || img.height || 600;
-    const c = drawCanvas(img, w, h, ["jpg","bmp","pdf","docx"].includes(fmt));
-    if (fmt === "pdf") { const d = new jspdf.jsPDF({ orientation: w > h ? "l" : "p", unit: "px", format: [w, h] }); d.addImage(c.toDataURL("image/jpeg", .92), "JPEG", 0, 0, w, h); add(d.output("blob")); }
+    if (fmt === "base64") {
+      const url = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(f); });
+      return [{ name: `${b}.base64.txt`, blob: txtBlob(url) }];
+    }
+    const img = await loadImg(f), o = opts();
+    let w = img.naturalWidth || img.width || 800, h = img.naturalHeight || img.height || 600;
+    if (o.max && Math.max(w, h) > o.max && fmt !== "ico" && fmt !== "txt-ocr") { const r = o.max / Math.max(w, h); w = Math.round(w * r); h = Math.round(h * r); }
+    const c = drawCanvas(img, w, h, ["jpg","bmp","pdf","docx","gif","txt-ocr"].includes(fmt));
+    if (fmt === "pdf") { const d = new jspdf.jsPDF({ orientation: w > h ? "l" : "p", unit: "px", format: [w, h] }); d.addImage(c.toDataURL("image/jpeg", o.q), "JPEG", 0, 0, w, h); add(d.output("blob")); }
     else if (fmt === "docx") add(await makeDocx([await imgBlock(c)]));
     else if (fmt === "bmp") add(await bmp(c));
-    else add(await toBlob(c, MIME[fmt]));
+    else if (fmt === "ico") add(await ico(img, w, h));
+    else if (fmt === "gif") add(await gifFrames(w, h, 1, x => x.drawImage(c, 0, 0), 0));
+    else if (fmt === "tiff") { await need(LIB.pako, LIB.utif); const d = c.getContext("2d").getImageData(0, 0, w, h).data; add(new Blob([UTIF.encodeImage(new Uint8Array(d.buffer), w, h)], { type: "image/tiff" })); }
+    else if (fmt === "txt-ocr") add(txtBlob((await ocr([c], prog))[0]));
+    else add(await toBlob(c, MIME[fmt], o.q));
   }
   else if (k === "pdf") {
     let pdf;
@@ -938,7 +1155,17 @@ async function convert(it, fmt, prog) {
     const n = pdf.numPages;
 
     if (MIME[fmt]) {
-      for (let i = 1; i <= n; i++) { add(await toBlob(await renderPage(pdf, i, 2), MIME[fmt]), `${b}-p${i}.${fmt}`); prog(i / n); }
+      for (let i = 1; i <= n; i++) { add(await toBlob(await renderPage(pdf, i, 2), MIME[fmt], opts().q), `${b}-p${i}.${fmt}`); prog(i / n); }
+    } else if (fmt === "txt-ocr") {
+      const txt = await ocr([...Array(n)].map((_, i) => () => renderPage(pdf, i + 1, 2.5)), prog);
+      add(txtBlob(txt.map((t, i) => n > 1 ? `--- Page ${i + 1} ---\n\n${t}` : t).join("\n\n")));
+    } else if (fmt === "pdf-pages") {
+      await need(LIB.pdflib);
+      const src = await PDFLib.PDFDocument.load(await f.arrayBuffer(), { ignoreEncryption: true });
+      for (let i = 0; i < src.getPageCount(); i++) {
+        const d = await PDFLib.PDFDocument.create(); d.addPage((await d.copyPages(src, [i]))[0]);
+        add(new Blob([await d.save()], { type: "application/pdf" }), `${b}-p${i + 1}.pdf`); prog((i + 1) / n);
+      }
     } else if (fmt === "docx") {
       // Word éditable : police, gras/italique, taille, couleur, alignement, retraits, images
       add(await pdfToDocx(pdf, prog));
@@ -955,41 +1182,74 @@ async function convert(it, fmt, prog) {
       const L = await pdfLayout(pdf, prog);
       if (fmt === "txt") add(txtBlob(layoutText(L)));
       else if (fmt === "html") add(txtBlob(layoutHtml(L), "text/html"));
+      else if (fmt === "md") add(txtBlob(await htmlToMd(layoutHtml(L)), "text/markdown"));
     }
   }
   else if (k === "docx") {
     const ab = await f.arrayBuffer();
     if (fmt === "txt") add(txtBlob((await mammoth.extractRawText({ arrayBuffer: ab })).value));
-    else { const html = (await mammoth.convertToHtml({ arrayBuffer: ab })).value; add(fmt === "html" ? txtBlob(htmlDoc(html), "text/html") : richPdf(await htmlToBlocks(html))); }
-  }
-  else if (k === "sheet" || (k === "text" && (["csv","json","xlsx"].includes(fmt) || (ext(f) === "csv" && fmt === "docx")))) {
-    let wb;
-    if (k === "sheet") wb = XLSX.read(await f.arrayBuffer());
     else {
-      const raw = await f.text();
-      if (ext(f) === "json") { wb = XLSX.utils.book_new(); const j = JSON.parse(raw); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(Array.isArray(j) ? j : [j]), "Feuille1"); }
-      else wb = XLSX.read(raw, { type: "string" });
+      const html = (await mammoth.convertToHtml({ arrayBuffer: ab })).value;
+      if (fmt === "html") add(txtBlob(htmlDoc(html), "text/html"));
+      else if (fmt === "md") add(txtBlob(await htmlToMd(html), "text/markdown"));
+      else add(richPdf(await htmlToBlocks(html)));
     }
-    const ws = wb.Sheets[wb.SheetNames[0]];
-    if (fmt === "csv") add(txtBlob(XLSX.utils.sheet_to_csv(ws), "text/csv"));
-    else if (fmt === "json") add(txtBlob(JSON.stringify(XLSX.utils.sheet_to_json(ws), null, 2), "application/json"));
-    else if (fmt === "txt") add(txtBlob(XLSX.utils.sheet_to_csv(ws, { FS: "\t" })));
-    else if (fmt === "docx") add(await richDocx(rowsToBlocks(XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" }))));
-    else if (fmt === "html") add(txtBlob(htmlDoc(XLSX.utils.sheet_to_html(ws).replace(/^[\s\S]*?<body>|<\/body>[\s\S]*$/g, "")), "text/html"));
-    else if (fmt === "pdf") add(richPdf(rowsToBlocks(XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" }))));
-    else add(new Blob([XLSX.write(wb, { type: "array", bookType: "xlsx" })], { type: "application/octet-stream" }));
+  }
+  else if (k === "sheet" || k === "data") {
+    const e0 = ext(f), mono = t => plainLines(t, true);
+    let wb, value, raw;
+    if (k === "sheet") wb = XLSX.read(await f.arrayBuffer(), { cellDates: true });
+    else {
+      raw = await f.text();
+      if (e0 === "json") { try { value = JSON.parse(raw); } catch (er) { throw new Error("JSON invalide : " + er.message); } }
+      else if (e0 === "yaml" || e0 === "yml") { await need(LIB.yaml); try { value = jsyaml.load(raw); } catch (er) { throw new Error("YAML invalide : " + er.message); } }
+      else if (e0 === "xml") value = xmlToObj(raw);
+      else wb = XLSX.read(raw, { type: "string", ...(e0 === "tsv" ? { FS: "\t" } : {}) });
+    }
+    const structured = value !== undefined;
+    if (structured) { wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(toRecords(value)), "Feuille1"); }
+    const sheets = wb.SheetNames.map(name => ({ name, ws: wb.Sheets[name] })), multi = sheets.length > 1;
+    const rows = ws => XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: false });
+    const perSheet = (fn, x, mime) => sheets.forEach(s => add(txtBlob(fn(s.ws), mime), multi ? `${b}-${s.name.replace(/[\\/:*?"<>|]/g, "_")}.${x}` : `${b}.${x}`));
+    const tree = () => structured ? value : multi ? Object.fromEntries(sheets.map(s => [s.name, XLSX.utils.sheet_to_json(s.ws, { defval: "" })])) : XLSX.utils.sheet_to_json(sheets[0].ws, { defval: "" });
+
+    if (fmt === "json") add(txtBlob(JSON.stringify(tree(), null, 2), "application/json"));
+    else if (fmt === "yaml") { await need(LIB.yaml); add(txtBlob(jsyaml.dump(tree(), { lineWidth: -1 }), "application/yaml")); }
+    else if (fmt === "xml") add(txtBlob(objToXml(structured ? value : multi ? { classeur: tree() } : { lignes: { ligne: tree() } }), "application/xml"));
+    else if (["xlsx","ods","xls"].includes(fmt)) add(new Blob([XLSX.write(wb, { type: "array", bookType: fmt === "xls" ? "biff8" : fmt })], { type: "application/octet-stream" }));
+    else if (fmt === "csv") perSheet(ws => XLSX.utils.sheet_to_csv(ws), "csv", "text/csv");
+    else if (fmt === "tsv") perSheet(ws => XLSX.utils.sheet_to_csv(ws, { FS: "\t" }), "tsv", "text/tab-separated-values");
+    else if (structured) {   // JSON / YAML / XML vers document : on garde le texte formaté
+      const pretty = e0 === "json" ? JSON.stringify(value, null, 2) : raw;
+      if (fmt === "txt") add(txtBlob(pretty));
+      else if (fmt === "md") add(txtBlob("```" + (e0 === "yml" ? "yaml" : e0) + "\n" + pretty + "\n```\n", "text/markdown"));
+      else if (fmt === "html") add(txtBlob(htmlDoc("<pre>" + esc(pretty) + "</pre>"), "text/html"));
+      else if (fmt === "pdf") add(textPdf(pretty));
+      else add(await richDocx(mono(pretty)));
+    }
+    else {                   // tableau → document
+      const title = s => multi ? [{ runs: [{ text: s.name, fam: "Arial", b: true, sz: 28, color: "000000" }], tabs: [], al: "left", lines: 1, lead: 17, before: 12, ind: 0, hang: 0, keep: true }] : [];
+      const blocks = () => sheets.flatMap(s => [...title(s), ...rowsToBlocks(rows(s.ws))]);
+      if (fmt === "txt") perSheet(ws => XLSX.utils.sheet_to_csv(ws, { FS: "\t" }), "txt");
+      else if (fmt === "md") add(txtBlob(sheets.map(s => (multi ? `## ${s.name}\n\n` : "") + mdTable(rows(s.ws))).join("\n"), "text/markdown"));
+      else if (fmt === "html") add(txtBlob(htmlDoc(sheets.map(s => (multi ? `<h2>${esc(s.name)}</h2>` : "") + XLSX.utils.sheet_to_html(s.ws).replace(/^[\s\S]*?<body>|<\/body>[\s\S]*$/g, "")).join("\n")), "text/html"));
+      else if (fmt === "pdf") add(richPdf(blocks()));
+      else add(await richDocx(blocks()));
+    }
   }
   else if (k === "text") {
-    let raw = await f.text(); const e0 = ext(f), isH = ["html","htm"].includes(e0), isMd = e0 === "md";
-    if (e0 === "json") { try { raw = JSON.stringify(JSON.parse(raw), null, 2); } catch (er) {} }
-    const html = isH ? raw : isMd ? mdToHtml(raw) : null, plain = isH ? htmlToText(raw) : raw;
+    const raw = await f.text(), e0 = ext(f), isH = ["html","htm"].includes(e0), isMd = ["md","markdown"].includes(e0);
+    const plain0 = e0 === "rtf" ? rtfText(raw) : raw;
+    const html = isH ? raw : isMd ? mdToHtml(raw) : null, plain = isH ? htmlToText(raw) : plain0;
     if (fmt === "pdf") add(html ? richPdf(await htmlToBlocks(html)) : textPdf(plain));
-    else if (fmt === "docx") add(await richDocx(html ? await htmlToBlocks(html) : plain.split(/\r?\n/).map(t => ({ runs: [{ text: t || " ", fam: e0 === "json" || e0 === "csv" ? "Courier New" : "Arial", sz: 22, color: "000000" }], tabs: [], al: "left", lines: 1, lead: 13.2, before: 0, ind: 0, hang: 0 }))));
+    else if (fmt === "docx") add(await richDocx(html ? await htmlToBlocks(html) : plainLines(plain)));
     else if (fmt === "txt") add(txtBlob(plain));
-    else add(txtBlob(html ? (isH ? raw : htmlDoc(html)) : htmlDoc("<pre>" + esc(raw) + "</pre>"), "text/html"));
+    else if (fmt === "md") add(txtBlob(isMd ? raw : html ? await htmlToMd(html) : plain, "text/markdown"));
+    else add(txtBlob(html ? (isH ? raw : htmlDoc(html)) : htmlDoc("<pre>" + esc(plain) + "</pre>"), "text/html"));
   }
   else { // video / audio
-    if (fmt === "wav") add(wav(await decode(f)));
+    if (fmt === "gif") add(await videoGif(f, prog));
+    else if (fmt === "wav") add(wav(await decode(f)));
     else if (fmt === "mp3") add(mp3(await decode(f)));
     else if (MIME[fmt]) {
       const v = document.createElement("video"); v.muted = true; v.src = URL.createObjectURL(f);
@@ -1007,10 +1267,9 @@ async function convert(it, fmt, prog) {
 /* ---------- Interface ---------- */
 function formats(k, f) {
   let l = [...OUT[k]];
-  if (k === "text") {
-    const e = ext(f);
-    if (e === "csv") l.push("json", "xlsx"); if (e === "json") l.push("csv", "xlsx");
-    l = l.filter(x => x !== (e === "htm" ? "html" : e));
+  if (k !== "image") {   // pour les images on garde le même format (utile pour redimensionner / compresser)
+    const e = ext(f), same = { htm: "html", yml: "yaml", markdown: "md", xlsm: "xlsx" }[e] || e;
+    l = l.filter(x => x !== same);
   }
   return l.filter(x => !MRX[x] || (window.MediaRecorder && MediaRecorder.isTypeSupported((k === "audio" ? "audio/" : "video/") + MRX[x])));
 }
@@ -1019,7 +1278,40 @@ function removeItem(id) {
   items = items.filter(it => it.id !== id);
   const el = document.querySelector(`[data-id="${id}"]`);
   if (el) el.remove();
+  updateActions();
+}
+
+function updateActions() {
   $("#actions").style.display = items.length ? "flex" : "none";
+  $("#merge").style.display = items.filter(it => it.kind === "image" || it.kind === "pdf").length >= 2 ? "" : "none";
+}
+
+/* Fusion : toutes les images et PDF de la liste → un seul PDF (dans l'ordre) */
+async function mergePdf() {
+  const list = items.filter(it => it.kind === "image" || it.kind === "pdf"), box = $("#mergeOut"), btn = $("#merge");
+  btn.disabled = true; box.className = "status"; box.innerHTML = 'Fusion…<div class="bar"><i></i></div>';
+  try {
+    await need(LIB.pdflib);
+    const { PDFDocument } = PDFLib, out = await PDFDocument.create();
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i].file;
+      if (list[i].kind === "pdf") {
+        const src = await PDFDocument.load(await f.arrayBuffer(), { ignoreEncryption: true });
+        (await out.copyPages(src, src.getPageIndices())).forEach(p => out.addPage(p));
+      } else {
+        const img = await loadImg(f), w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+        const jpg = await out.embedJpg(await (await toBlob(drawCanvas(img, w, h, true), "image/jpeg", opts().q)).arrayBuffer());
+        const PW = w > h ? 841.89 : 595.28, PH = w > h ? 595.28 : 841.89, m = 20, r = Math.min((PW - 2 * m) / w, (PH - 2 * m) / h);
+        out.addPage([PW, PH]).drawImage(jpg, { x: (PW - w * r) / 2, y: (PH - h * r) / 2, width: w * r, height: h * r });
+      }
+      box.querySelector("i").style.width = Math.round((i + 1) / list.length * 100) + "%";
+    }
+    const blob = new Blob([await out.save()], { type: "application/pdf" }), a = document.createElement("a");
+    a.className = "btn-action btn-download"; a.href = URL.createObjectURL(blob); a.download = "fusion.pdf";
+    a.textContent = `⬇ Télécharger fusion.pdf (${out.getPageCount()} pages, ${size(blob.size)})`;
+    box.innerHTML = '<div class="dl-group"></div>'; box.firstChild.append(a);
+  } catch (e) { box.className = "status err"; box.textContent = "Erreur : " + (e.message || e); }
+  btn.disabled = false;
 }
 
 function add(files) {
@@ -1046,7 +1338,7 @@ function add(files) {
           <div class="meta">${k} · ${size(f.size)}</div>
         </div>
         <span class="meta">→</span>
-        <select>${formats(k, f).map(x => `<option value="${x}">${LBL[x] || x}</option>`).join("")}</select>
+        <select>${formats(k, f).map(x => `<option value="${x}">${LBL[k + ":" + x] || LBL[x] || x}</option>`).join("")}</select>
         <button class="btn-convert">Convertir</button>
         <button class="btn-remove" title="Supprimer">✕</button>
         <div class="status"></div>
@@ -1058,7 +1350,7 @@ function add(files) {
     row.querySelector(".btn-remove").onclick = () => removeItem(id);
     $("#list").append(row);
   }
-  $("#actions").style.display = items.length ? "flex" : "none";
+  updateActions();
 }
 
 async function run(it) {
@@ -1146,4 +1438,5 @@ drop.onclick = () => input.click();
 input.onchange = () => { add(input.files); input.value = ""; };
 
 $("#all").onclick = async () => { for (const it of items) if (it.kind) await run(it); };
-$("#clear").onclick = () => { items.length = 0; $("#list").innerHTML = ""; $("#actions").style.display = "none"; };
+$("#merge").onclick = mergePdf;
+$("#clear").onclick = () => { [...items].forEach(it => removeItem(it.id)); $("#mergeOut").innerHTML = ""; };
